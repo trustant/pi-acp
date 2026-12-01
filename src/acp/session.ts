@@ -286,6 +286,10 @@ export class PiAcpSession {
   // The overall agent loop completes when `agent_end` is emitted.
   private inAgentLoop = false
   private activityState = 'idle'
+  // Last provider error of the running turn (assistant message_end with
+  // stopReason "error"). Published once, at agent_end, so a failed attempt
+  // that Pi later retries successfully never reaches the UI.
+  private lastProviderError: string | null = null
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
@@ -478,6 +482,7 @@ export class PiAcpSession {
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
     this.inAgentLoop = false
+    this.lastProviderError = null
 
     this.pendingTurn = { resolve: t.resolve, reject: t.reject }
     this.emitActivity('thinking', 'Thinking', true)
@@ -827,9 +832,26 @@ export class PiAcpSession {
         break
       }
 
+      case 'message_end': {
+        // WHY: a provider failure (quota exhausted, unreachable host, bad key)
+        // ends the turn with an assistant message carrying stopReason "error".
+        // Without forwarding it the turn just stops silently in the UI.
+        const msg = (ev as any).message
+        if (msg?.role === 'assistant') {
+          this.lastProviderError =
+            msg.stopReason === 'error' && typeof msg.errorMessage === 'string' && msg.errorMessage.trim()
+              ? msg.errorMessage
+              : null
+        }
+        break
+      }
+
       case 'agent_end': {
         // Ensure all updates derived from pi events are delivered before we resolve
         // the ACP `session/prompt` request.
+        const providerError = this.cancelRequested ? null : this.lastProviderError
+        this.lastProviderError = null
+        if (providerError) this.emitProviderError(providerError)
         this.emitActivity('idle', 'Idle', false)
         void this.flushEmits().finally(() => {
           const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
@@ -858,6 +880,23 @@ export class PiAcpSession {
       default:
         break
     }
+  }
+
+  private emitProviderError(message: string): void {
+    // Versioned metadata extension, like activity: ACP has no standard field
+    // for a provider failure that ends a turn.
+    this.emit({
+      sessionUpdate: 'session_info_update',
+      _meta: {
+        piAcp: {
+          providerError: {
+            version: 1,
+            message,
+            timestamp: new Date().toISOString()
+          }
+        }
+      }
+    })
   }
 
   private emitActivity(state: string, label: string, active: boolean): void {

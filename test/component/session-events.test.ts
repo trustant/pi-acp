@@ -820,3 +820,55 @@ test('PiAcpSession: expands /command before sending to pi', async () => {
   const reason = await p
   assert.equal(reason, 'end_turn')
 })
+
+function newProviderErrorSession() {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+  const providerErrors = () =>
+    conn.updates
+      .map(entry => (entry.update as any)?._meta?.piAcp?.providerError)
+      .filter(Boolean)
+  return { conn, proc, session, providerErrors }
+}
+
+test('PiAcpSession: publishes a providerError when the turn ends on an assistant error', async () => {
+  const { proc, session, providerErrors } = newProviderErrorSession()
+  const prompt = session.prompt('hi')
+  const errorMessage = '429 {"error":"you (user) have reached your session usage limit"}'
+  proc.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage } })
+  proc.emit({ type: 'agent_end' })
+  await prompt
+
+  const errors = providerErrors()
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].version, 1)
+  assert.equal(errors[0].message, errorMessage)
+})
+
+test('PiAcpSession: no providerError for a normal turn or after a successful retry', async () => {
+  const { proc, session, providerErrors } = newProviderErrorSession()
+  const prompt = session.prompt('hi')
+  proc.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '503 overloaded' } })
+  proc.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop' } })
+  proc.emit({ type: 'agent_end' })
+  await prompt
+  assert.equal(providerErrors().length, 0)
+})
+
+test('PiAcpSession: no providerError when the turn was cancelled', async () => {
+  const { proc, session, providerErrors } = newProviderErrorSession()
+  const prompt = session.prompt('hi')
+  void session.cancel()
+  proc.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'aborted' } })
+  proc.emit({ type: 'agent_end' })
+  await prompt
+  assert.equal(providerErrors().length, 0)
+})
