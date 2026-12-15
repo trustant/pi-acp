@@ -19,8 +19,7 @@ import {
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
-  type SetSessionModeResponse,
-  type StopReason
+  type SetSessionModeResponse
 } from '@agentclientprotocol/sdk'
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
@@ -895,12 +894,16 @@ export class PiAcpAgent implements ACPAgent {
 
     const result = await session.prompt(message, images)
 
-    // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
-    // unless we know this was a cancellation.
-    const stopReason: StopReason =
-      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
+    // ACP StopReason has no "error". A failed run used to be reported as
+    // end_turn, which made clients (TruACP templates) count a prompt pi never
+    // ran, or that ended on a provider error, as done. Fail the request
+    // instead, so the client sees the error (trustant/trustant#315).
+    if (result === 'error') {
+      if (session.wasCancelRequested()) return { stopReason: 'cancelled' }
+      throw RequestError.internalError(undefined, session.takeLastError() ?? 'pi failed to run the prompt')
+    }
 
-    return { stopReason }
+    return { stopReason: result }
   }
 
   async cancel(params: CancelNotification): Promise<void> {
@@ -1289,7 +1292,9 @@ async function getThinkingState(
     try {
       const data = (await proc.getAvailableThinkingLevels()) as any
       const levels: unknown[] = Array.isArray(data?.levels) ? data.levels : []
-      const known = levels.filter((level): level is ThinkingLevel => typeof level === 'string' && isThinkingLevel(level))
+      const known = levels.filter(
+        (level): level is ThinkingLevel => typeof level === 'string' && isThinkingLevel(level)
+      )
       return known.length ? known : null
     } catch {
       return null
