@@ -40,6 +40,35 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
 
+// pi >= 0.80.4 emits `agent_settled` once a run is over, after any automatic
+// retry, compaction or continuation. Learned from the first one seen, so
+// older pi releases keep ending a turn at `agent_end` (trustant/trustant#315).
+let piEmitsAgentSettled = false
+
+/** Test hook: forget what was learned about the running pi. */
+export function resetPiCapabilitiesForTest(): void {
+  piEmitsAgentSettled = false
+}
+
+/**
+ * The error of the run's last assistant message, or null when it did not end
+ * on an error.
+ */
+function lastAssistantError(ev: PiRpcEvent): string | null {
+  const messages = (ev as { messages?: unknown }).messages
+  if (!Array.isArray(messages)) return null
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i] as { role?: unknown; stopReason?: unknown; errorMessage?: unknown } | null
+    if (m && m.role === 'assistant') {
+      if (m.stopReason !== 'error') return null
+      return typeof m.errorMessage === 'string' && m.errorMessage
+        ? m.errorMessage
+        : 'The model provider returned an error.'
+    }
+  }
+  return null
+}
+
 type PendingTurn = {
   resolve: (reason: StopReason) => void
   reject: (err: unknown) => void
@@ -286,6 +315,13 @@ export class PiAcpSession {
   // The overall agent loop completes when `agent_end` is emitted.
   private inAgentLoop = false
   private activityState = 'idle'
+  // Why the last prompt resolved as 'error' (a provider error after retries,
+  // or pi refusing the prompt), for the agent to report it to the client.
+  private lastRunError: string | null = null
+  private lastError: string | null = null
+  // Set when a run was finished at `agent_end` (pi not yet known to emit
+  // `agent_settled`); swallows that run's own late settle.
+  private settleOwedByFinishedRun = false
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
@@ -402,6 +438,13 @@ export class PiAcpSession {
     return this.cancelRequested
   }
 
+  /** Why the last prompt resolved as 'error'; cleared by reading it. */
+  takeLastError(): string | null {
+    const error = this.lastError
+    this.lastError = null
+    return error
+  }
+
   private emit(update: SessionUpdate): void {
     // Serialize update delivery.
     this.lastEmit = this.lastEmit
@@ -501,6 +544,7 @@ export class PiAcpSession {
           this.pendingTurn?.reject(authErr)
         } else {
           const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
+          if (reason === 'error') this.lastError = err instanceof Error ? err.message : String(err)
           this.pendingTurn?.resolve(reason)
         }
 
@@ -805,11 +849,16 @@ export class PiAcpSession {
         break
       }
 
+      // pi >= 0.80 names these `compaction_*`; older releases used
+      // `auto_compaction_*`. Map both so a long compaction is not shown as a
+      // plain "Thinking" pause (trustant/trustant#315).
+      case 'compaction_start':
       case 'auto_compaction_start': {
         this.emitActivity('compacting', 'Compacting context', true)
         break
       }
 
+      case 'compaction_end':
       case 'auto_compaction_end': {
         this.emitActivity('thinking', 'Thinking', true)
         break
@@ -828,36 +877,69 @@ export class PiAcpSession {
       }
 
       case 'agent_end': {
-        // Ensure all updates derived from pi events are delivered before we resolve
-        // the ACP `session/prompt` request.
-        this.emitActivity('idle', 'Idle', false)
-        void this.flushEmits().finally(() => {
-          const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
-          this.pendingTurn?.resolve(reason)
-          this.pendingTurn = null
-          this.inAgentLoop = false
+        this.lastRunError = lastAssistantError(ev)
+        // WHY (trustant/trustant#315): `agent_end` is not the end of the run.
+        // pi emits it with `willRetry: true` before an automatic provider
+        // retry, and may compact and continue after it. Resolving here returned
+        // an empty turn to the client while pi kept working, and the client's
+        // next prompt was then refused with "Agent is already processing".
+        // Keep the turn open across a retry, and when this pi announces
+        // `agent_settled` wait for that, the end of the whole run.
+        if ((ev as { willRetry?: unknown }).willRetry === true) break
+        if (piEmitsAgentSettled) break
+        // Until this process has seen one `agent_settled`, assume an older pi
+        // and finish here; the settle that may still follow belongs to this
+        // run and must not end the next queued turn.
+        this.settleOwedByFinishedRun = true
+        this.finishTurn()
+        break
+      }
 
-          // Start next queued prompt, if any.
-          const next = this.turnQueue.shift()
-          if (next) {
-            this.emit({
-              sessionUpdate: 'agent_message_chunk',
-              content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
-            })
-            this.startTurn(next)
-          } else {
-            this.emit({
-              sessionUpdate: 'session_info_update',
-              _meta: { piAcp: { queueDepth: 0, running: false } }
-            })
-          }
-        })
+      case 'agent_settled': {
+        piEmitsAgentSettled = true
+        if (this.settleOwedByFinishedRun) {
+          this.settleOwedByFinishedRun = false
+          break
+        }
+        this.finishTurn()
         break
       }
 
       default:
         break
     }
+  }
+
+  /**
+   * End the in-flight prompt: deliver every pending update first, then resolve
+   * the ACP `session/prompt` request and start the next queued prompt.
+   */
+  private finishTurn(): void {
+    if (!this.pendingTurn) return
+    this.emitActivity('idle', 'Idle', false)
+    void this.flushEmits().finally(() => {
+      const reason: StopReason = this.cancelRequested ? 'cancelled' : this.lastRunError ? 'error' : 'end_turn'
+      if (reason === 'error') this.lastError = this.lastRunError
+      this.pendingTurn?.resolve(reason)
+      this.pendingTurn = null
+      this.inAgentLoop = false
+      this.lastRunError = null
+
+      // Start next queued prompt, if any.
+      const next = this.turnQueue.shift()
+      if (next) {
+        this.emit({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `Starting queued message. (${this.turnQueue.length} remaining)` }
+        })
+        this.startTurn(next)
+      } else {
+        this.emit({
+          sessionUpdate: 'session_info_update',
+          _meta: { piAcp: { queueDepth: 0, running: false } }
+        })
+      }
+    })
   }
 
   private emitActivity(state: string, label: string, active: boolean): void {
