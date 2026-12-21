@@ -1,5 +1,6 @@
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 import { PiAcpAgent } from './acp/agent.js'
+import { installProcessDiagnostics } from './diagnostics.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
@@ -20,6 +21,8 @@ if (process.argv.includes('--terminal-login')) {
 
   process.exit(typeof res.status === 'number' ? res.status : 1)
 }
+
+installProcessDiagnostics()
 
 const input = new WritableStream<Uint8Array>({
   write(chunk) {

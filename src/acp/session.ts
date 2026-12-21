@@ -11,6 +11,7 @@ import type {
 import { RequestError } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { diagnostic } from '../diagnostics.js'
 import { PiRpcProcess, PiRpcSpawnError, type PiRpcEvent } from '../pi-rpc/process.js'
 import type { EffectivePiLaunchConfig } from '../pi-rpc/launch-config.js'
 import { maybeAuthRequiredError } from './auth-required.js'
@@ -48,6 +49,66 @@ let piEmitsAgentSettled = false
 /** Test hook: forget what was learned about the running pi. */
 export function resetPiCapabilitiesForTest(): void {
   piEmitsAgentSettled = false
+}
+
+/** Record why pi ended or paused a run (trustant/trustant#338). */
+function logPiEvent(sessionId: string, ev: PiRpcEvent): void {
+  const session = sessionId
+  switch (ev.type) {
+    case 'agent_end': {
+      const messages = Array.isArray(ev.messages) ? ev.messages : []
+      const last = messages.filter(m => m?.role === 'assistant').pop()
+      // 'stop' is a normal end. 'length' (output token limit) reaches the
+      // client as a normal end too, so this line is its only trace.
+      if (last && last.stopReason !== 'stop') {
+        diagnostic('run_end', {
+          session,
+          stopReason: last.stopReason,
+          error: last.errorMessage,
+          model: last.model,
+          willRetry: ev.willRetry
+        })
+      }
+      break
+    }
+    case 'tool_execution_end':
+      // The name only: a tool's output may hold user data.
+      if (ev.isError) diagnostic('tool_failed', { session, tool: ev.toolName })
+      break
+    case 'extension_ui_request':
+      if (ev.method === 'notify' && (ev.notifyType === 'error' || ev.notifyType === 'warning')) {
+        diagnostic('pi_notice', { session, level: ev.notifyType, message: ev.message })
+      }
+      break
+    case 'auto_retry_start':
+      diagnostic('retry_start', {
+        session,
+        attempt: ev.attempt,
+        maxAttempts: ev.maxAttempts,
+        delayMs: ev.delayMs,
+        error: ev.errorMessage
+      })
+      break
+    case 'auto_retry_end':
+      diagnostic('retry_end', { session, success: ev.success, attempt: ev.attempt, error: ev.finalError })
+      break
+    case 'compaction_start':
+    case 'auto_compaction_start':
+      diagnostic('compaction_start', { session, reason: ev.reason })
+      break
+    case 'compaction_end':
+    case 'auto_compaction_end':
+      diagnostic('compaction_end', {
+        session,
+        aborted: ev.aborted,
+        willRetry: ev.willRetry,
+        error: ev.errorMessage
+      })
+      break
+    case 'extension_error':
+      diagnostic('extension_error', { session, extension: ev.extensionPath, event: ev.event, error: ev.error })
+      break
+  }
 }
 
 /**
@@ -350,7 +411,19 @@ export class PiAcpSession {
     this.conn = opts.conn
     this.fileCommands = opts.fileCommands ?? []
 
-    this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.proc.onEvent(ev => {
+      logPiEvent(this.sessionId, ev)
+      this.handlePiEvent(ev)
+    })
+    this.proc.onExit?.(() => {
+      if (!this.pendingTurn) return
+      diagnostic('pi_exit_during_turn', {
+        session: this.sessionId,
+        activity: this.activityState,
+        queued: this.turnQueue.length,
+        cancelRequested: this.cancelRequested
+      })
+    })
   }
 
   setStartupInfo(text: string) {
@@ -383,6 +456,11 @@ export class PiAcpSession {
       // If a turn is already running, enqueue.
       if (this.pendingTurn) {
         this.turnQueue.push(queued)
+        diagnostic('prompt_queued', {
+          session: this.sessionId,
+          position: this.turnQueue.length,
+          reason: 'pi is still running another prompt'
+        })
 
         // Best-effort: notify client that a prompt was queued.
         // This doesn't work in Zed yet, needs to be revisited
@@ -414,6 +492,13 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    diagnostic('pi_interrupted', {
+      session: this.sessionId,
+      reason: 'cancel requested by the client',
+      running: Boolean(this.pendingTurn),
+      activity: this.activityState,
+      queuedPromptsDropped: this.turnQueue.length
+    })
     this.emitActivity('stopping', 'Stopping', true)
 
     if (this.turnQueue.length) {
@@ -431,7 +516,12 @@ export class PiAcpSession {
     }
 
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
-    await this.proc.abort()
+    try {
+      await this.proc.abort()
+    } catch (err) {
+      diagnostic('abort_failed', { session: this.sessionId, error: String(err) })
+      throw err
+    }
   }
 
   wasCancelRequested(): boolean {
@@ -454,7 +544,8 @@ export class PiAcpSession {
           update
         })
       )
-      .catch(() => {
+      .catch(err => {
+        diagnostic('client_update_failed', { session: this.sessionId, error: String(err) })
         // Ignore notification errors (client may have gone away). We still want
         // prompt completion.
       })
@@ -535,6 +626,7 @@ export class PiAcpSession {
     // Important: pi may emit multiple `turn_end` events (e.g. when the model requests tools).
     // The full prompt is finished when we see `agent_end`.
     this.proc.prompt(t.message, t.images).catch(err => {
+      diagnostic('prompt_refused', { session: this.sessionId, error: String(err) })
       // If the subprocess errors before we get an `agent_end`, treat as error unless cancelled.
       // Also ensure we flush any already-enqueued updates first.
       void this.flushEmits().finally(() => {
@@ -825,7 +917,8 @@ export class PiAcpSession {
       }
 
       case 'extension_ui_request': {
-        void this.handleExtensionUiRequest(ev).catch(() => {
+        void this.handleExtensionUiRequest(ev).catch(err => {
+          diagnostic('extension_ui_failed', { session: this.sessionId, error: String(err) })
           const id = stringProp(ev, 'id')
           if (!id) {
             return
