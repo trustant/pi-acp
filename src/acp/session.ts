@@ -41,16 +41,6 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
 
-// pi >= 0.80.4 emits `agent_settled` once a run is over, after any automatic
-// retry, compaction or continuation. Learned from the first one seen, so
-// older pi releases keep ending a turn at `agent_end` (trustant/trustant#315).
-let piEmitsAgentSettled = false
-
-/** Test hook: forget what was learned about the running pi. */
-export function resetPiCapabilitiesForTest(): void {
-  piEmitsAgentSettled = false
-}
-
 /** Record why pi ended or paused a run (trustant/trustant#338). */
 function logPiEvent(sessionId: string, ev: PiRpcEvent): void {
   const session = sessionId
@@ -373,16 +363,13 @@ export class PiAcpSession {
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
 
   // pi can emit multiple `turn_end` events for a single user prompt (e.g. after tool_use).
-  // The overall agent loop completes when `agent_end` is emitted.
+  // The overall agent loop completes when `agent_settled` is emitted.
   private inAgentLoop = false
   private activityState = 'idle'
   // Why the last prompt resolved as 'error' (a provider error after retries,
   // or pi refusing the prompt), for the agent to report it to the client.
   private lastRunError: string | null = null
   private lastError: string | null = null
-  // Set when a run was finished at `agent_end` (pi not yet known to emit
-  // `agent_settled`); swallows that run's own late settle.
-  private settleOwedByFinishedRun = false
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
@@ -624,10 +611,10 @@ export class PiAcpSession {
 
     // Kick off pi, but completion is determined by pi events, not the RPC response.
     // Important: pi may emit multiple `turn_end` events (e.g. when the model requests tools).
-    // The full prompt is finished when we see `agent_end`.
+    // The full prompt is finished when we see `agent_settled`.
     this.proc.prompt(t.message, t.images).catch(err => {
       diagnostic('prompt_refused', { session: this.sessionId, error: String(err) })
-      // If the subprocess errors before we get an `agent_end`, treat as error unless cancelled.
+      // If the subprocess errors before we get an `agent_settled`, treat as error unless cancelled.
       // Also ensure we flush any already-enqueued updates first.
       void this.flushEmits().finally(() => {
         // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
@@ -965,35 +952,20 @@ export class PiAcpSession {
 
       case 'turn_end': {
         // pi uses `turn_end` for sub-steps (e.g. tool_use) and will often start another turn.
-        // Do NOT resolve the ACP `session/prompt` here; wait for `agent_end`.
+        // Do NOT resolve the ACP `session/prompt` here; wait for `agent_settled`.
         break
       }
 
       case 'agent_end': {
         this.lastRunError = lastAssistantError(ev)
-        // WHY (trustant/trustant#315): `agent_end` is not the end of the run.
-        // pi emits it with `willRetry: true` before an automatic provider
-        // retry, and may compact and continue after it. Resolving here returned
-        // an empty turn to the client while pi kept working, and the client's
-        // next prompt was then refused with "Agent is already processing".
-        // Keep the turn open across a retry, and when this pi announces
-        // `agent_settled` wait for that, the end of the whole run.
-        if ((ev as { willRetry?: unknown }).willRetry === true) break
-        if (piEmitsAgentSettled) break
-        // Until this process has seen one `agent_settled`, assume an older pi
-        // and finish here; the settle that may still follow belongs to this
-        // run and must not end the next queued turn.
-        this.settleOwedByFinishedRun = true
-        this.finishTurn()
+        // WHY (trustant/trustant#315, #338): `agent_end` is not the end of the
+        // run. pi may retry, compact the context and continue after it, and
+        // refuses a prompt meanwhile ("Agent is already processing"). Only
+        // `agent_settled` (pi >= 0.80.4; pi.version pins a later one) ends it.
         break
       }
 
       case 'agent_settled': {
-        piEmitsAgentSettled = true
-        if (this.settleOwedByFinishedRun) {
-          this.settleOwedByFinishedRun = false
-          break
-        }
         this.finishTurn()
         break
       }
