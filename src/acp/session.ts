@@ -361,6 +361,8 @@ export class PiAcpSession {
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
   // and clients may hide progress if we ever downgrade back to `pending`.
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
+  // Tool calls of the message being streamed, by content index.
+  private streamedToolCalls = new Map<number, { id: string; name: string; partialArgs: string }>()
 
   // pi can emit multiple `turn_end` events for a single user prompt (e.g. after tool_use).
   // The overall agent loop completes when `agent_settled` is emitted.
@@ -588,6 +590,25 @@ export class PiAcpSession {
     })
   }
 
+  /**
+   * The tool call an assistant event belongs to, as far as it was streamed.
+   * pi >= 0.84 names it in `toolcall_start`, sends its arguments as text
+   * deltas, and gives the complete call in `toolcall_end`.
+   */
+  private streamedToolCall(ame: any): any {
+    const index = Number(ame.contentIndex ?? 0)
+    if (ame.type === 'toolcall_start') {
+      this.streamedToolCalls.set(index, { id: ame.id, name: ame.toolName, partialArgs: '' })
+    }
+    const streamed = this.streamedToolCalls.get(index)
+    if (ame.type === 'toolcall_end') {
+      this.streamedToolCalls.delete(index)
+      return ame.toolCall ?? streamed
+    }
+    if (streamed && ame.type === 'toolcall_delta') streamed.partialArgs += String(ame.delta ?? '')
+    return streamed
+  }
+
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
@@ -671,11 +692,7 @@ export class PiAcpSession {
         // Surface tool calls ASAP so clients (e.g. Zed) can show a tool-in-use/loading UI
         // while the model is still streaming tool call args.
         if (ame?.type === 'toolcall_start' || ame?.type === 'toolcall_delta' || ame?.type === 'toolcall_end') {
-          const toolCall =
-            // pi sometimes includes the tool call directly on the event
-            (ame as any)?.toolCall ??
-            // ...and always includes it in the partial assistant message at contentIndex
-            (ame as any)?.partial?.content?.[(ame as any)?.contentIndex ?? 0]
+          const toolCall = this.streamedToolCall(ame)
 
           const toolCallId = String((toolCall as any)?.id ?? '')
           const toolName = String((toolCall as any)?.name ?? 'tool')

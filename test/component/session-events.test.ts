@@ -502,19 +502,26 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
     type: 'message_update',
     assistantMessageEvent: {
       type: 'toolcall_start',
-      toolCall: {
-        id: 't1',
-        name: 'write',
-        arguments: { path: '/tmp/test.txt', content: 'hello' }
-      }
+      contentIndex: 1,
+      id: 't1',
+      toolName: 'write'
     }
   })
-
   await new Promise(r => setTimeout(r, 0))
-
+  // The call is shown as soon as the model names the tool.
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  assert.equal((conn.updates[0]!.update as any).title, 'write')
+
+  const json = JSON.stringify({ path: '/tmp/test.txt', content: 'hello' })
+  for (const delta of [json.slice(0, 12), json.slice(12)]) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 1, delta } })
+  }
+  await new Promise(r => setTimeout(r, 0))
+  const last = conn.updates.at(-1)!.update as any
+  assert.equal(last.toolCallId, 't1')
+  assert.deepEqual(last.rawInput, { path: '/tmp/test.txt', content: 'hello' })
+  assert.deepEqual(last.locations, [{ path: '/tmp/test.txt' }])
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {
