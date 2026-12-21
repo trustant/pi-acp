@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import * as readline from 'node:readline'
+import { diagnostic, piStderrLine } from '../diagnostics.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './command.js'
 import { piLaunchArgs, type EffectivePiLaunchConfig } from './launch-config.js'
 
@@ -85,6 +86,7 @@ export class PiRpcProcess {
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
   private readonly preludeLines: string[] = []
+  private exitHandlers: Array<() => void> = []
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
@@ -119,12 +121,16 @@ export class PiRpcProcess {
     })
 
     child.on('exit', (code, signal) => {
+      // `killed` is set when this adapter signalled pi itself (dispose).
+      diagnostic(child.killed ? 'pi_exit' : 'pi_exit_UNEXPECTED', { pid: child.pid, code, signal })
+      for (const h of this.exitHandlers) h()
       const err = new Error(`pi process exited (code=${code}, signal=${signal})`)
       for (const [, p] of this.pending) p.reject(err)
       this.pending.clear()
     })
 
     child.on('error', err => {
+      diagnostic('pi_process_error', { error: String(err) })
       for (const [, p] of this.pending) p.reject(err)
       this.pending.clear()
     })
@@ -173,6 +179,7 @@ export class PiRpcProcess {
       })
     } catch (e: any) {
       const code = typeof e?.code === 'string' ? e.code : undefined
+      diagnostic('pi_start_failed', { command: cmd, error: String(e) })
       if (code === 'ENOENT') {
         throw new PiRpcSpawnError(
           `Could not start pi: executable not found (command: ${cmd}). Pi needs to be installed before it can run in ACP clients. Install it via \`npm install -g @earendil-works/pi-coding-agent\` or ensure \`pi\` is on your PATH. Then try again.`,
@@ -187,9 +194,9 @@ export class PiRpcProcess {
       throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e })
     }
 
-    child.stderr.on('data', () => {
-      // leave stderr untouched; ACP clients may capture it.
-    })
+    diagnostic('pi_start', { pid: child.pid })
+    // pi's own errors end up in the client's log.
+    readline.createInterface({ input: child.stderr }).on('line', piStderrLine)
 
     const proc = new PiRpcProcess(child)
 
@@ -217,6 +224,11 @@ export class PiRpcProcess {
     return () => {
       this.eventHandlers = this.eventHandlers.filter(h => h !== handler)
     }
+  }
+
+  /** Called when the pi process ends, for any reason. */
+  onExit(handler: () => void): void {
+    this.exitHandlers.push(handler)
   }
 
   dispose(signal: NodeJS.Signals | number = 'SIGTERM'): void {

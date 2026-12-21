@@ -11,6 +11,7 @@ import type {
 import { RequestError } from '@agentclientprotocol/sdk'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
+import { diagnostic } from '../diagnostics.js'
 import { PiRpcProcess, PiRpcSpawnError, type PiRpcEvent } from '../pi-rpc/process.js'
 import type { EffectivePiLaunchConfig } from '../pi-rpc/launch-config.js'
 import { maybeAuthRequiredError } from './auth-required.js'
@@ -40,14 +41,64 @@ type SessionCreateParams = {
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
 
-// pi >= 0.80.4 emits `agent_settled` once a run is over, after any automatic
-// retry, compaction or continuation. Learned from the first one seen, so
-// older pi releases keep ending a turn at `agent_end` (trustant/trustant#315).
-let piEmitsAgentSettled = false
-
-/** Test hook: forget what was learned about the running pi. */
-export function resetPiCapabilitiesForTest(): void {
-  piEmitsAgentSettled = false
+/** Record why pi ended or paused a run (trustant/trustant#338). */
+function logPiEvent(sessionId: string, ev: PiRpcEvent): void {
+  const session = sessionId
+  switch (ev.type) {
+    case 'agent_end': {
+      const messages = Array.isArray(ev.messages) ? ev.messages : []
+      const last = messages.filter(m => m?.role === 'assistant').pop()
+      // 'stop' is a normal end. 'length' (output token limit) reaches the
+      // client as a normal end too, so this line is its only trace.
+      if (last && last.stopReason !== 'stop') {
+        diagnostic('run_end', {
+          session,
+          stopReason: last.stopReason,
+          error: last.errorMessage,
+          model: last.model,
+          willRetry: ev.willRetry
+        })
+      }
+      break
+    }
+    case 'tool_execution_end':
+      // The name only: a tool's output may hold user data.
+      if (ev.isError) diagnostic('tool_failed', { session, tool: ev.toolName })
+      break
+    case 'extension_ui_request':
+      if (ev.method === 'notify' && (ev.notifyType === 'error' || ev.notifyType === 'warning')) {
+        diagnostic('pi_notice', { session, level: ev.notifyType, message: ev.message })
+      }
+      break
+    case 'auto_retry_start':
+      diagnostic('retry_start', {
+        session,
+        attempt: ev.attempt,
+        maxAttempts: ev.maxAttempts,
+        delayMs: ev.delayMs,
+        error: ev.errorMessage
+      })
+      break
+    case 'auto_retry_end':
+      diagnostic('retry_end', { session, success: ev.success, attempt: ev.attempt, error: ev.finalError })
+      break
+    case 'compaction_start':
+    case 'auto_compaction_start':
+      diagnostic('compaction_start', { session, reason: ev.reason })
+      break
+    case 'compaction_end':
+    case 'auto_compaction_end':
+      diagnostic('compaction_end', {
+        session,
+        aborted: ev.aborted,
+        willRetry: ev.willRetry,
+        error: ev.errorMessage
+      })
+      break
+    case 'extension_error':
+      diagnostic('extension_error', { session, extension: ev.extensionPath, event: ev.event, error: ev.error })
+      break
+  }
 }
 
 /**
@@ -310,18 +361,17 @@ export class PiAcpSession {
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
   // and clients may hide progress if we ever downgrade back to `pending`.
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
+  // Tool calls of the message being streamed, by content index.
+  private streamedToolCalls = new Map<number, { id: string; name: string; partialArgs: string }>()
 
   // pi can emit multiple `turn_end` events for a single user prompt (e.g. after tool_use).
-  // The overall agent loop completes when `agent_end` is emitted.
+  // The overall agent loop completes when `agent_settled` is emitted.
   private inAgentLoop = false
   private activityState = 'idle'
   // Why the last prompt resolved as 'error' (a provider error after retries,
   // or pi refusing the prompt), for the agent to report it to the client.
   private lastRunError: string | null = null
   private lastError: string | null = null
-  // Set when a run was finished at `agent_end` (pi not yet known to emit
-  // `agent_settled`); swallows that run's own late settle.
-  private settleOwedByFinishedRun = false
 
   // For ACP diff support: capture file contents before edit/write mutations,
   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
@@ -350,7 +400,19 @@ export class PiAcpSession {
     this.conn = opts.conn
     this.fileCommands = opts.fileCommands ?? []
 
-    this.proc.onEvent(ev => this.handlePiEvent(ev))
+    this.proc.onEvent(ev => {
+      logPiEvent(this.sessionId, ev)
+      this.handlePiEvent(ev)
+    })
+    this.proc.onExit?.(() => {
+      if (!this.pendingTurn) return
+      diagnostic('pi_exit_during_turn', {
+        session: this.sessionId,
+        activity: this.activityState,
+        queued: this.turnQueue.length,
+        cancelRequested: this.cancelRequested
+      })
+    })
   }
 
   setStartupInfo(text: string) {
@@ -383,6 +445,11 @@ export class PiAcpSession {
       // If a turn is already running, enqueue.
       if (this.pendingTurn) {
         this.turnQueue.push(queued)
+        diagnostic('prompt_queued', {
+          session: this.sessionId,
+          position: this.turnQueue.length,
+          reason: 'pi is still running another prompt'
+        })
 
         // Best-effort: notify client that a prompt was queued.
         // This doesn't work in Zed yet, needs to be revisited
@@ -414,6 +481,13 @@ export class PiAcpSession {
   async cancel(): Promise<void> {
     // Cancel current and clear any queued prompts.
     this.cancelRequested = true
+    diagnostic('pi_interrupted', {
+      session: this.sessionId,
+      reason: 'cancel requested by the client',
+      running: Boolean(this.pendingTurn),
+      activity: this.activityState,
+      queuedPromptsDropped: this.turnQueue.length
+    })
     this.emitActivity('stopping', 'Stopping', true)
 
     if (this.turnQueue.length) {
@@ -431,7 +505,12 @@ export class PiAcpSession {
     }
 
     // Abort the currently running turn (if any). If nothing is running, this is a no-op.
-    await this.proc.abort()
+    try {
+      await this.proc.abort()
+    } catch (err) {
+      diagnostic('abort_failed', { session: this.sessionId, error: String(err) })
+      throw err
+    }
   }
 
   wasCancelRequested(): boolean {
@@ -454,7 +533,8 @@ export class PiAcpSession {
           update
         })
       )
-      .catch(() => {
+      .catch(err => {
+        diagnostic('client_update_failed', { session: this.sessionId, error: String(err) })
         // Ignore notification errors (client may have gone away). We still want
         // prompt completion.
       })
@@ -510,6 +590,25 @@ export class PiAcpSession {
     })
   }
 
+  /**
+   * The tool call an assistant event belongs to, as far as it was streamed.
+   * pi >= 0.84 names it in `toolcall_start`, sends its arguments as text
+   * deltas, and gives the complete call in `toolcall_end`.
+   */
+  private streamedToolCall(ame: any): any {
+    const index = Number(ame.contentIndex ?? 0)
+    if (ame.type === 'toolcall_start') {
+      this.streamedToolCalls.set(index, { id: ame.id, name: ame.toolName, partialArgs: '' })
+    }
+    const streamed = this.streamedToolCalls.get(index)
+    if (ame.type === 'toolcall_end') {
+      this.streamedToolCalls.delete(index)
+      return ame.toolCall ?? streamed
+    }
+    if (streamed && ame.type === 'toolcall_delta') streamed.partialArgs += String(ame.delta ?? '')
+    return streamed
+  }
+
   private cleanupToolCall(toolCallId: string): void {
     this.currentToolCalls.delete(toolCallId)
     this.fileSnapshots.delete(toolCallId)
@@ -533,9 +632,10 @@ export class PiAcpSession {
 
     // Kick off pi, but completion is determined by pi events, not the RPC response.
     // Important: pi may emit multiple `turn_end` events (e.g. when the model requests tools).
-    // The full prompt is finished when we see `agent_end`.
+    // The full prompt is finished when we see `agent_settled`.
     this.proc.prompt(t.message, t.images).catch(err => {
-      // If the subprocess errors before we get an `agent_end`, treat as error unless cancelled.
+      diagnostic('prompt_refused', { session: this.sessionId, error: String(err) })
+      // If the subprocess errors before we get an `agent_settled`, treat as error unless cancelled.
       // Also ensure we flush any already-enqueued updates first.
       void this.flushEmits().finally(() => {
         // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
@@ -592,11 +692,7 @@ export class PiAcpSession {
         // Surface tool calls ASAP so clients (e.g. Zed) can show a tool-in-use/loading UI
         // while the model is still streaming tool call args.
         if (ame?.type === 'toolcall_start' || ame?.type === 'toolcall_delta' || ame?.type === 'toolcall_end') {
-          const toolCall =
-            // pi sometimes includes the tool call directly on the event
-            (ame as any)?.toolCall ??
-            // ...and always includes it in the partial assistant message at contentIndex
-            (ame as any)?.partial?.content?.[(ame as any)?.contentIndex ?? 0]
+          const toolCall = this.streamedToolCall(ame)
 
           const toolCallId = String((toolCall as any)?.id ?? '')
           const toolName = String((toolCall as any)?.name ?? 'tool')
@@ -825,7 +921,8 @@ export class PiAcpSession {
       }
 
       case 'extension_ui_request': {
-        void this.handleExtensionUiRequest(ev).catch(() => {
+        void this.handleExtensionUiRequest(ev).catch(err => {
+          diagnostic('extension_ui_failed', { session: this.sessionId, error: String(err) })
           const id = stringProp(ev, 'id')
           if (!id) {
             return
@@ -872,35 +969,20 @@ export class PiAcpSession {
 
       case 'turn_end': {
         // pi uses `turn_end` for sub-steps (e.g. tool_use) and will often start another turn.
-        // Do NOT resolve the ACP `session/prompt` here; wait for `agent_end`.
+        // Do NOT resolve the ACP `session/prompt` here; wait for `agent_settled`.
         break
       }
 
       case 'agent_end': {
         this.lastRunError = lastAssistantError(ev)
-        // WHY (trustant/trustant#315): `agent_end` is not the end of the run.
-        // pi emits it with `willRetry: true` before an automatic provider
-        // retry, and may compact and continue after it. Resolving here returned
-        // an empty turn to the client while pi kept working, and the client's
-        // next prompt was then refused with "Agent is already processing".
-        // Keep the turn open across a retry, and when this pi announces
-        // `agent_settled` wait for that, the end of the whole run.
-        if ((ev as { willRetry?: unknown }).willRetry === true) break
-        if (piEmitsAgentSettled) break
-        // Until this process has seen one `agent_settled`, assume an older pi
-        // and finish here; the settle that may still follow belongs to this
-        // run and must not end the next queued turn.
-        this.settleOwedByFinishedRun = true
-        this.finishTurn()
+        // WHY (trustant/trustant#315, #338): `agent_end` is not the end of the
+        // run. pi may retry, compact the context and continue after it, and
+        // refuses a prompt meanwhile ("Agent is already processing"). Only
+        // `agent_settled` (pi >= 0.80.4; pi.version pins a later one) ends it.
         break
       }
 
       case 'agent_settled': {
-        piEmitsAgentSettled = true
-        if (this.settleOwedByFinishedRun) {
-          this.settleOwedByFinishedRun = false
-          break
-        }
         this.finishTurn()
         break
       }

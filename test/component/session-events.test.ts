@@ -289,6 +289,7 @@ test('PiAcpSession: emits structured activity for auto_retry_start', async () =>
   const retry = conn.updates.find(entry => (entry.update as any)?._meta?.piAcp?.activity?.state === 'retrying')
   assert.equal((retry?.update as any)?._meta?.piAcp?.activity?.label, 'Retrying (attempt 2/5, waiting 2s)...')
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -313,6 +314,7 @@ test('PiAcpSession: formats a positive sub-second auto_retry_start delay as wait
   const retry = conn.updates.find(entry => (entry.update as any)?._meta?.piAcp?.activity?.state === 'retrying')
   assert.equal((retry?.update as any)?._meta?.piAcp?.activity?.label, 'Retrying (attempt 1/3, waiting 1s)...')
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -337,6 +339,7 @@ test('PiAcpSession: falls back to a generic retry message when auto_retry_start 
   const retry = conn.updates.find(entry => (entry.update as any)?._meta?.piAcp?.activity?.state === 'retrying')
   assert.equal((retry?.update as any)?._meta?.piAcp?.activity?.label, 'Retrying...')
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -368,6 +371,7 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
   assert.equal((retry?.update as any)?._meta?.piAcp?.activity?.label, 'Retrying (attempt 1/4, waiting 2s)...')
   assert.equal((retry?.update as any)?._meta?.piAcp?.activity?.label.includes('provider overloaded'), false)
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -393,6 +397,7 @@ test('PiAcpSession: returns activity to thinking after auto_retry_end', async ()
   const states = conn.updates.map(entry => (entry.update as any)?._meta?.piAcp?.activity?.state).filter(Boolean)
   assert.deepEqual(states, ['thinking', 'retrying', 'thinking'])
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -417,6 +422,7 @@ test('PiAcpSession: emits compacting activity for auto_compaction_start', async 
   const compacting = conn.updates.find(entry => (entry.update as any)?._meta?.piAcp?.activity?.state === 'compacting')
   assert.equal((compacting?.update as any)?._meta?.piAcp?.activity?.label, 'Compacting context')
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -442,6 +448,7 @@ test('PiAcpSession: returns activity to thinking after auto_compaction_end', asy
   const states = conn.updates.map(entry => (entry.update as any)?._meta?.piAcp?.activity?.state).filter(Boolean)
   assert.deepEqual(states, ['thinking', 'compacting', 'thinking'])
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -474,6 +481,7 @@ test('PiAcpSession: keeps retry activity separate from assistant text', async ()
     true
   )
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   await prompt
 })
 
@@ -494,19 +502,26 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
     type: 'message_update',
     assistantMessageEvent: {
       type: 'toolcall_start',
-      toolCall: {
-        id: 't1',
-        name: 'write',
-        arguments: { path: '/tmp/test.txt', content: 'hello' }
-      }
+      contentIndex: 1,
+      id: 't1',
+      toolName: 'write'
     }
   })
-
   await new Promise(r => setTimeout(r, 0))
-
+  // The call is shown as soon as the model names the tool.
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  assert.equal((conn.updates[0]!.update as any).title, 'write')
+
+  const json = JSON.stringify({ path: '/tmp/test.txt', content: 'hello' })
+  for (const delta of [json.slice(0, 12), json.slice(12)]) {
+    proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: 1, delta } })
+  }
+  await new Promise(r => setTimeout(r, 0))
+  const last = conn.updates.at(-1)!.update as any
+  assert.equal(last.toolCallId, 't1')
+  assert.deepEqual(last.rawInput, { path: '/tmp/test.txt', content: 'hello' })
+  assert.deepEqual(last.locations, [{ path: '/tmp/test.txt' }])
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {
@@ -637,7 +652,7 @@ test('PiAcpSession: omits edit tool line when oldText matches multiple times', a
   assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: filePath }])
 })
 
-test('PiAcpSession: prompt resolves end_turn on agent_end', async () => {
+test('PiAcpSession: prompt resolves end_turn on agent_settled', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -654,6 +669,7 @@ test('PiAcpSession: prompt resolves end_turn on agent_end', async () => {
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   const reason = await p
   assert.equal(reason, 'end_turn')
 })
@@ -693,6 +709,7 @@ test('PiAcpSession: does not re-emit startup info on first prompt after it was a
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
 
   const reason = await p
   assert.equal(reason, 'end_turn')
@@ -716,13 +733,14 @@ test('PiAcpSession: cancel flips stopReason to cancelled', async () => {
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
   const reason = await p
 
   assert.equal(proc.abortCount, 1)
   assert.equal(reason, 'cancelled')
 })
 
-test('PiAcpSession: queues concurrent prompt and starts it after agent_end', async () => {
+test('PiAcpSession: queues concurrent prompt and starts it after agent_settled', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
 
@@ -744,6 +762,7 @@ test('PiAcpSession: queues concurrent prompt and starts it after agent_end', asy
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
 
   const r1 = await first
   assert.equal(r1, 'end_turn')
@@ -754,6 +773,7 @@ test('PiAcpSession: queues concurrent prompt and starts it after agent_end', asy
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
 
   const r2 = await second
   assert.equal(r2, 'end_turn')
@@ -781,6 +801,7 @@ test('PiAcpSession: cancel clears queued prompts', async () => {
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
 
   const r1 = await first
   const r2 = await second
@@ -816,6 +837,7 @@ test('PiAcpSession: expands /command before sending to pi', async () => {
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'turn_end' })
   proc.emit({ type: 'agent_end' })
+  proc.emit({ type: 'agent_settled' })
 
   const reason = await p
   assert.equal(reason, 'end_turn')

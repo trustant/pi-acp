@@ -8,6 +8,8 @@ export type EffectivePiLaunchConfig = {
   skills: { discover: boolean; paths: string[] }
   promptTemplates: { paths: string[] }
   sessionDir?: string
+  /** MCP config file for pi-mcp-adapter (its `--mcp-config` flag). */
+  mcpConfig?: string
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -64,6 +66,11 @@ export function parseTrustantPiLaunch(meta: unknown, cwd: string): EffectivePiLa
     throw new Error('trustant.piLaunch.sessionDir must be a non-empty path')
   }
 
+  const mcpConfig = raw.mcpConfig
+  if (mcpConfig !== undefined && (typeof mcpConfig !== 'string' || !mcpConfig.trim())) {
+    throw new Error('trustant.piLaunch.mcpConfig must be a non-empty path')
+  }
+
   return {
     version: TRUSTANT_PI_LAUNCH_VERSION,
     extensions: {
@@ -79,7 +86,8 @@ export function parseTrustantPiLaunch(meta: unknown, cwd: string): EffectivePiLa
     },
     ...(typeof rawSessionDir === 'string'
       ? { sessionDir: isAbsolute(rawSessionDir) ? rawSessionDir : resolve(cwd, rawSessionDir) }
-      : {})
+      : {}),
+    ...(typeof mcpConfig === 'string' ? { mcpConfig: resolve(cwd, mcpConfig) } : {})
   }
 }
 
@@ -97,5 +105,6 @@ export function piLaunchArgs(config: EffectivePiLaunchConfig): string[] {
   for (const path of config.skills.paths) args.push('--skill', path)
   for (const path of config.promptTemplates.paths) args.push('--prompt-template', path)
   if (config.sessionDir) args.push('--session-dir', config.sessionDir)
+  if (config.mcpConfig) args.push('--mcp-config', config.mcpConfig)
   return args
 }

@@ -22,7 +22,8 @@ test('Trustant Pi launch config produces discrete validated argv entries', () =>
           extensions: { discover: false, paths: ['extensions/my extension.ts'] },
           skills: { discover: false, paths: ['/shared/skills'] },
           promptTemplates: { paths: ['prompts'] },
-          sessionDir: '.pi-sessions'
+          sessionDir: '.pi-sessions',
+          mcpConfig: '.mcp.json'
         }
       }
     },
@@ -39,7 +40,9 @@ test('Trustant Pi launch config produces discrete validated argv entries', () =>
     '--prompt-template',
     '/workspace/app/prompts',
     '--session-dir',
-    '/workspace/app/.pi-sessions'
+    '/workspace/app/.pi-sessions',
+    '--mcp-config',
+    '/workspace/app/.mcp.json'
   ])
 })
 
